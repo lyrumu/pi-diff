@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import {
@@ -6,6 +7,7 @@ import {
   MAX_PATCH_BYTES,
   MAX_TOTAL_PATCH_BYTES,
   type FilePatch,
+  type FileMode,
   type FileStatus,
   type Patch,
 } from "./diff-engine.ts";
@@ -49,7 +51,7 @@ interface Stat {
 
 /** Drain capped output without retaining more than the byte budget. */
 function run(cwd: string, args: readonly string[], maxOutputBytes = 64 * 1024 * 1024) {
-  return new Promise<{ text: string; truncated: boolean; exitCode: number }>((resolve) => {
+  return new Promise<{ text: string; truncated: boolean; invalidUtf8: boolean; exitCode: number }>((resolve) => {
     const child = spawn("git", [...BASE_ARGS, ...args], { cwd, stdio: ["ignore", "pipe", "pipe"] });
     const chunks: Buffer[] = [];
     let size = 0;
@@ -64,8 +66,14 @@ function run(cwd: string, args: readonly string[], maxOutputBytes = 64 * 1024 * 
       }
     });
     child.stderr.resume();
-    child.on("error", () => resolve({ text: "", truncated: false, exitCode: 1 }));
-    child.on("close", (code) => resolve({ text: Buffer.concat(chunks).toString("utf8"), truncated, exitCode: code ?? 1 }));
+    child.on("error", () => resolve({ text: "", truncated: false, invalidUtf8: false, exitCode: 1 }));
+    child.on("close", (code) => {
+      const output = Buffer.concat(chunks);
+      // The trailing partial patch may end in the middle of a valid UTF-8 character.
+      const complete = truncated && args.includes("--patch")
+        ? output.subarray(0, Math.max(0, output.lastIndexOf("\ndiff --git "))) : output;
+      resolve({ text: output.toString("utf8"), truncated, invalidUtf8: !isUtf8(complete), exitCode: code ?? 1 });
+    });
   });
 }
 
@@ -130,7 +138,7 @@ async function mergeBase(cwd: string, base: string) {
   return result.exitCode === 0 ? result.text.trim() || undefined : undefined;
 }
 
-async function nativePatch(root: string, ref: string | undefined, item: Item, context: number, target?: "HEAD"): Promise<Patch> {
+async function nativePatch(root: string, ref: string | undefined, item: Item, context: number, target?: "HEAD"): Promise<Patch & { binary: boolean }> {
   const result = await run(root, [
     "--literal-pathspecs", "diff",
     ...(item.code === "??" || ref === undefined ? ["--no-index"] : []),
@@ -141,7 +149,11 @@ async function nativePatch(root: string, ref: string | undefined, item: Item, co
   if (result.exitCode !== 0 && !(result.exitCode === 1 && (item.code === "??" || ref === undefined))) {
     throw new Error(`Unable to read Git patch for ${item.file}`);
   }
-  return { text: result.truncated ? "" : result.text, truncated: result.truncated };
+  const binary = !result.truncated && result.invalidUtf8;
+  const text = result.truncated ? "" : binary
+    ? (result.text.match(/^(?:old mode|new mode|new file mode|deleted file mode) (?:100644|100755|120000)$/gm) ?? []).join("\n")
+    : result.text;
+  return { text, truncated: result.truncated, binary };
 }
 
 async function statUntracked(root: string, file: string): Promise<Stat | undefined> {
@@ -155,7 +167,7 @@ async function files(
   ref: string | undefined,
   list: Item[],
   stats: Map<string, Stat>,
-  batch: { patches: Map<string, string>; capped: boolean },
+  batch: { patches: Map<string, string>; capped: boolean; retry?: ReadonlySet<string> },
   context: number,
   target?: "HEAD",
 ): Promise<FilePatch[]> {
@@ -166,13 +178,15 @@ async function files(
     const stat = stats.get(item.file) ?? (!target && item.status === "added" ? await statUntracked(root, item.file) : undefined);
     let patch = emptyPatch(item.file);
     let tooLarge = capped;
+    let binary = stat?.binary ?? false;
     if (!capped) {
       const batched = batch.patches.get(item.file);
       if (batched !== undefined) patch = batched;
-      else if (item.code !== "??" && batch.capped) tooLarge = true;
+      else if (item.code !== "??" && batch.capped && !batch.retry?.has(item.file)) tooLarge = true;
       else {
         const result = await nativePatch(root, ref, item, context, target);
         tooLarge = result.truncated;
+        binary ||= result.binary;
         if (!result.truncated && result.text) patch = result.text;
       }
       if (Buffer.byteLength(patch) > MAX_PATCH_BYTES) tooLarge = true;
@@ -187,15 +201,23 @@ async function files(
         capped = total >= MAX_TOTAL_PATCH_BYTES;
       }
     }
-    const binary = stat?.binary || /^Binary files .+ differ$/m.test(patch);
+    binary ||= /^Binary files .+ differ$/m.test(patch);
+    const modes: Pick<FilePatch, "oldMode" | "newMode"> = {};
+    for (const [, header, mode] of patch.matchAll(/^(old mode|new mode|new file mode|deleted file mode) (100644|100755|120000)$/gm)) {
+      if (header === "old mode" || header === "deleted file mode") modes.oldMode = mode as FileMode;
+      if (header === "new mode" || header === "new file mode") modes.newMode = mode as FileMode;
+      if (header === "new file mode") modes.oldMode ??= null;
+      if (header === "deleted file mode") modes.newMode ??= null;
+    }
     next.push({
       file: item.file,
       status: item.status,
       patch: binary ? "" : patch,
-      additions: stat?.additions ?? 0,
-      deletions: stat?.deletions ?? 0,
+      additions: binary ? 0 : stat?.additions ?? 0,
+      deletions: binary ? 0 : stat?.deletions ?? 0,
       ...(binary ? { binary: true } : {}),
       ...(tooLarge ? { tooLarge: true } : {}),
+      ...modes,
     });
   }
   return next;
@@ -246,14 +268,25 @@ export const Git = {
       const file = tokens[idx + 1];
       return idx % 2 === 0 && file ? [{ file, code, status: kind(code) }] : [];
     });
-    const result = list.length === 0 ? { text: "", truncated: false, exitCode: 0 }
+    const result = list.length === 0 ? { text: "", truncated: false, invalidUtf8: false, exitCode: 0 }
       : await run(cwd, [...args, "--patch", `--unified=${context}`, ...revisions], MAX_TOTAL_PATCH_BYTES);
     if (result.exitCode !== 0) throw new Error("Unable to read Git changes");
     const merged = new Map(list.map((item) => [item.file, item]));
     for (const item of extra) if (item.code === "??" && !merged.has(item.file)) merged.set(item.file, item);
+    const patches = chunksByFile(result, (index) => list[index]?.file);
+    const retry = new Set<string>();
+    if (result.invalidUtf8) {
+      // The trailing partial chunk is already gone. Re-read only chunks with possible decoding loss.
+      for (const [file, patch] of patches) {
+        if (!patch.includes("\uFFFD")) continue;
+        patches.delete(file);
+        retry.add(file);
+      }
+    }
     return files(root, ref, [...merged.values()], new Map(numstat(counts.text).map((stat) => [stat.file, stat])), {
-      patches: chunksByFile(result, (index) => list[index]?.file),
+      patches,
       capped: result.truncated,
+      retry,
     }, context, target);
   },
 
@@ -374,5 +407,15 @@ export const Git = {
     } catch {
       return null;
     }
+  },
+
+  /** Git tree mode at the pinned revision; null only when the path is absent. */
+  async revisionMode(cwd: string, rev: string, path: string): Promise<FileMode | null> {
+    const result = await run(cwd, ["--literal-pathspecs", "ls-tree", "--full-tree", "-z", rev, "--", path]);
+    if (result.exitCode !== 0 || result.truncated) throw new Error(`Unable to read Git mode for ${path}`);
+    if (!result.text) return null;
+    const entry = /^(100644|100755|120000) blob [a-f0-9]+\t([^\0]+)\0$/.exec(result.text);
+    if (!entry || entry[2] !== path) throw new Error(`Unsupported Git file type for ${path}`);
+    return entry[1] as FileMode;
   },
 } as const;

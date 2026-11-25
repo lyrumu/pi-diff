@@ -69,7 +69,7 @@ await test("git: edit/write/bash changes land in one turn diff (3 files)", async
     await tracker.recordFileChange("new.txt", { fromToolEvent: true });
     await writeFile("new.txt", "brand new\n");
     // Simulate bash: sed b.txt (bash-detected, b.txt was clean at turn start).
-    await tracker.onBashStart("call-1");
+    await tracker.onBashStart("call-1", "sed -i '' 's/keep/KEPT/' b.txt");
     await exec("sed", ["-i", "", "s/keep/KEPT/", "b.txt"]);
     await tracker.onBashEnd("call-1");
 
@@ -123,7 +123,7 @@ await test("git: bash staging (git add) mid-turn keeps the correct old side", as
 
     const { tracker } = makeTracker();
     await tracker.onTurnStart();
-    await tracker.onBashStart("call-1");
+    await tracker.onBashStart("call-1", 'printf changed > c.txt; git add c.txt');
     // bash: modify AND stage the file
     await writeFile("c.txt", "v1\nv2-staged\n");
     await git(dir, "add", "c.txt");
@@ -157,7 +157,7 @@ await test("git: bash-modified pre-dirty file uses the turn-start snapshot", asy
 
     const { tracker } = makeTracker();
     await tracker.onTurnStart();
-    await tracker.onBashStart("call-1");
+    await tracker.onBashStart("call-1", "sed -i '' 's/user dirty/agent edit/' d.txt");
     await exec("sed", ["-i", "", "s/user dirty/agent edit/", "d.txt"]);
     await tracker.onBashEnd("call-1");
     await tracker.finalizeTurn();
@@ -242,7 +242,7 @@ await test("git: file created then reverted in-session is dropped from session v
 });
 
 // ------------------------------------------------------------- no-git scenario
-await test("no-git: edit known old side; bash change is baselineUnknown", async () => {
+await test("no-git: explicit edit and shell targets preserve exact old sides", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-diff-nogit-"));
   const prevCwd = process.cwd();
   process.chdir(dir);
@@ -254,7 +254,7 @@ await test("no-git: edit known old side; bash change is baselineUnknown", async 
     await tracker.recordFileChange("x.txt", { fromToolEvent: true });
     await writeFile("x.txt", "orig\nnew\n");
     // bash creates + modifies files
-    await tracker.onBashStart("call-1");
+    await tracker.onBashStart("call-1", "printf 'from bash' > bashmade.txt; sed -i '' 's/orig/EDIT/' x.txt");
     await writeFile("bashmade.txt", "from bash\n");
     await exec("sed", ["-i", "", "s/orig/EDIT/", "x.txt"]); // bash also touches x.txt (already registered)
     await tracker.onBashEnd("call-1");
@@ -266,7 +266,7 @@ await test("no-git: edit known old side; bash change is baselineUnknown", async 
     assert.equal(x.baselineUnknown, undefined, "tool-event files keep their old side");
     assert.ok(x.patch.includes("-orig"));
     const made = tracker.turns()[0]!.patches.find((p) => p.file === "bashmade.txt")!;
-    assert.equal(made.baselineUnknown, true, "bash-created file has an unknown baseline");
+    assert.equal(made.baselineUnknown, undefined, "literal shell creation has a captured absent baseline");
     assert.equal(made.status, "added");
   } finally {
     process.chdir(prevCwd);

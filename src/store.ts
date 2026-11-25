@@ -1,5 +1,9 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { FilePatch } from "./diff-engine.ts";
+import type { Language } from "./language.ts";
+import { isAbsolute } from "node:path";
+
+export type TrackingIssue = "shell" | "scan" | "capture" | "tools";
 
 /** Persisted shape of one turn's diff, stored as custom entry `pi-diff.turn`. */
 export interface TurnDiffEntryData {
@@ -11,6 +15,10 @@ export interface TurnDiffEntryData {
   fileCount: number;
   /** Self-contained patches; the TUI renders from these alone. */
   patches: FilePatch[];
+  /** Capture root disambiguates relative identities if the session changes cwd. */
+  cwd?: string;
+  /** Display-only task receipt metadata; absent in older records. */
+  summary?: { language: Language; aborted: boolean; issues: TrackingIssue[] };
 }
 
 export const CUSTOM_TYPE = "pi-diff.turn" as const;
@@ -27,7 +35,7 @@ export function appendTurnDiff(
   appendEntry(CUSTOM_TYPE, data);
 }
 
-function isTurnDiffData(value: unknown): value is TurnDiffEntryData {
+export function isTurnDiffData(value: unknown): value is TurnDiffEntryData {
   if (typeof value !== "object" || value === null) return false;
   const v = value as Record<string, unknown>;
   return (
@@ -35,8 +43,17 @@ function isTurnDiffData(value: unknown): value is TurnDiffEntryData {
     typeof v.endedAt === "string" && Number.isFinite(Date.parse(v.endedAt)) &&
     typeof v.fileCount === "number" && Number.isSafeInteger(v.fileCount) && v.fileCount >= 0 &&
     Array.isArray(v.patches) &&
-    v.fileCount === v.patches.length && v.patches.every(isFilePatch)
+    v.fileCount === v.patches.length && v.patches.every(isFilePatch) &&
+    (v.cwd === undefined || (typeof v.cwd === "string" && isAbsolute(v.cwd) && !v.cwd.includes("\0"))) &&
+    (v.summary === undefined || isSummary(v.summary))
   );
+}
+
+function isSummary(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const summary = value as Record<string, unknown>;
+  return (summary.language === "en" || summary.language === "zh-CN") && typeof summary.aborted === "boolean" &&
+    Array.isArray(summary.issues) && summary.issues.every((issue) => ["shell", "scan", "capture", "tools"].includes(issue));
 }
 
 function isFilePatch(value: unknown): value is FilePatch {
@@ -48,6 +65,7 @@ function isFilePatch(value: unknown): value is FilePatch {
     typeof p.additions === "number" && Number.isSafeInteger(p.additions) && p.additions >= 0 &&
     typeof p.deletions === "number" && Number.isSafeInteger(p.deletions) && p.deletions >= 0 &&
     [p.oldHash, p.newHash].every((hash) => hash === undefined || hash === null || (typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash))) &&
+    [p.oldMode, p.newMode].every((mode) => mode === undefined || mode === null || mode === "100644" || mode === "100755" || mode === "120000") &&
     [p.binary, p.tooLarge, p.baselineUnknown, p.unavailable, p.cumulativeFallback].every((flag) => flag === undefined || typeof flag === "boolean");
 }
 

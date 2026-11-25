@@ -1,7 +1,7 @@
 /** Stage 4 adversarial checks; all filesystem fixtures live in temporary directories. */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -44,7 +44,7 @@ async function workspace(fn: (dir: string, git: (...args: string[]) => Promise<v
 const tracker = (dir: string, appendEntry: (type: string, data: unknown) => void = () => {}) =>
   new Tracker({ appendEntry } as never, new SnapshotStore(join(dir, "..", "snapshots")));
 
-async function edit(t: Tracker, file: string, content: string | null) {
+async function edit(t: Tracker, file: string, content: string | Buffer | null) {
   await t.onTurnStart();
   await t.recordFileChange(file, { fromToolEvent: true });
   if (content === null) await rm(file);
@@ -91,13 +91,13 @@ test("no-git shell deletions, net-zero failed writes and literal backslash paths
     await writeFile("deleted", "old\n");
     const deleted = tracker(dir);
     await deleted.onTurnStart();
-    await deleted.onBashStart("bash");
+    await deleted.onBashStart("bash", "rm deleted");
     await rm("deleted");
     await deleted.onBashEnd("bash");
     await deleted.finalizeTurn();
     const [patch] = deleted.turns()[0]!.patches;
     assert.equal(patch!.status, "deleted");
-    assert.equal(patch!.baselineUnknown, true);
+    assert.equal(patch!.baselineUnknown, undefined);
     assert.equal((await deleted.sessionPatches()).length, 1, "unknown old side must not be dropped as net-zero");
 
     const failed = tracker(dir);
@@ -109,6 +109,7 @@ test("no-git shell deletions, net-zero failed writes and literal backslash paths
 
     const copied = tracker(dir);
     await copied.onTurnStart();
+    await copied.recordFileChange("copied-with-old-mtime", { fromToolEvent: true });
     await writeFile("copied-with-old-mtime", "copy\n");
     const oldTime = new Date(0);
     await utimes("copied-with-old-mtime", oldTime, oldTime);
@@ -129,7 +130,7 @@ test("Git scans detect a dirty path becoming clean and changes committed inside 
     await writeFile("x", "user dirty\n");
     const restored = tracker(dir);
     await restored.onTurnStart();
-    await restored.onBashStart("restore");
+    await restored.onBashStart("restore", "printf base > x");
     await writeFile("x", "base\n");
     await restored.onBashEnd("restore");
     await restored.finalizeTurn();
@@ -137,7 +138,7 @@ test("Git scans detect a dirty path becoming clean and changes committed inside 
 
     const committed = tracker(dir);
     await committed.onTurnStart();
-    await committed.onBashStart("commit");
+    await committed.onBashStart("commit", "printf changed > x; git add x; git commit -m changed");
     await writeFile("x", "committed during bash\n");
     await git("add", "-A");
     await git("commit", "-qm", "during bash");
@@ -230,37 +231,31 @@ test("no-Git scans detect same-size rewrites and replacements with preserved mti
       await utimes("x", new Date(0), new Date(0));
       const t = tracker(dir);
       await t.onTurnStart();
-      await t.onBashStart("preserve-time");
+      await t.onBashStart("preserve-time", "printf changed > x");
       if (replace) await rm("x");
       await writeFile("x", "after!\n");
       await utimes("x", new Date(0), new Date(0));
       await t.onBashEnd("preserve-time");
       await t.finalizeTurn();
       assert.deepEqual(t.turns()[0]!.patches.map((p) => p.file), ["x"]);
-      assert.equal(t.turns()[0]!.patches[0]!.baselineUnknown, true);
+      assert.equal(t.turns()[0]!.patches[0]!.baselineUnknown, undefined);
       assert.match(t.turns()[0]!.patches[0]!.patch, /\+after!/);
     }
   });
 });
 
-test("failed scans release shell, turn and aborted-call temporary markers", async () => {
+test("task hooks never scan unrelated directories or create workspace markers", async () => {
   await workspace(async (dir) => {
     const t = tracker(dir);
-    const markers: string[] = [];
-    const makeMarker = t.makeMarker.bind(t);
-    t.makeMarker = async () => {
-      const marker = await makeMarker();
-      markers.push(marker);
-      return marker;
-    };
+    await mkdir("unrelated-private-directory");
+    await chmod("unrelated-private-directory", 0);
     await t.onTurnStart();
-    await t.onBashStart("failed");
-    await t.onBashStart("aborted");
-    t.scanWorkspace = async () => { throw new Error("scan failed"); };
-    await assert.rejects(t.onBashEnd("failed"), /scan failed/);
-    await assert.rejects(readFile(markers[1]!), { code: "ENOENT" });
-    await assert.rejects(t.finalizeTurn(), /scan failed/);
-    for (const marker of markers) await assert.rejects(readFile(marker), { code: "ENOENT" });
+    await t.onBashStart("opaque");
+    await t.onBashEnd("opaque");
+    await t.finalizeTurn({ language: "en", aborted: false });
+    assert.deepEqual(t.turns()[0]!.patches, []);
+    assert.deepEqual(t.turns()[0]!.summary!.issues, ["shell"]);
+    await chmod("unrelated-private-directory", 0o700);
   });
 });
 
@@ -318,7 +313,7 @@ test("starting pi in a Git subdirectory preserves dirty and committed old sides"
     await t.onTurnStart();
     await t.recordFileChange("x", { fromToolEvent: true });
     await writeFile("x", "agent\n");
-    await t.onBashStart("bash");
+    await t.onBashStart("bash", "printf changed > y");
     await writeFile("y", "changed\n");
     await t.onBashEnd("bash");
     await t.finalizeTurn();
@@ -352,9 +347,12 @@ test("corrupt entries and invalid hash hints are rejected at their trust boundar
     const invalid = [
       { ...valid, turn: NaN }, { ...valid, turn: -1 }, { ...valid, endedAt: "broken" },
       { ...valid, fileCount: 99 },
-      ...[{ status: "invalid" }, { additions: Infinity }, { deletions: -1 }, { oldHash: "../../outside" }, { tooLarge: "true" }].map((change) => ({ ...valid, patches: [{ ...valid.patches[0], ...change }] })),
+      ...[{ status: "invalid" }, { additions: Infinity }, { deletions: -1 }, { oldHash: "../../outside" }, { tooLarge: "true" }, { oldMode: "100777" }, { newMode: 100644 }].map((change) => ({ ...valid, patches: [{ ...valid.patches[0], ...change }] })),
     ];
     assert.equal(collectTurnDiffs([wrap(valid), ...invalid.map(wrap)] as never).length, 1);
+    for (const oldMode of [null, "100644", "100755", "120000"]) {
+      assert.equal(collectTurnDiffs([wrap({ ...valid, patches: [{ ...valid.patches[0], oldMode, newMode: "100644" }] })] as never).length, 1);
+    }
     const cache = new SnapshotStore(join(dir, "cache"));
     assert.equal(await cache.get("../../outside"), null);
     assert.equal(await cache.get("z".repeat(64)), null);
@@ -464,7 +462,7 @@ test("real session JSONL restart and tree branch replay retain patches and next 
   });
 });
 
-test("real codemode delegates to a child writer; the turn scan catches both Git and no-Git changes", async () => {
+test("opaque custom writers are not attributed by directory scans in Git or no-Git", async () => {
   for (const repo of [false, true]) await workspace(async (dir) => {
     const t = tracker(dir);
     await t.onTurnStart();
@@ -478,9 +476,8 @@ test("real codemode delegates to a child writer; the turn scan catches both Git 
     } as never);
     assert.equal(result.isError, undefined);
     await t.finalizeTurn();
-    const child = t.turns()[0]!.patches.find((patch) => patch.file === "child.txt")!;
-    assert.match(child.patch, /\+child write/);
-    assert.equal(child.baselineUnknown, repo ? undefined : true);
+    assert.deepEqual(t.turns()[0]!.patches, []);
+    assert.equal(await readFile("child.txt", "utf8"), "child write\n");
     assert.equal(result.details.calls[0]!.name, "spawn");
   }, repo);
 });
@@ -501,5 +498,170 @@ test("aggregate session and per-turn binary/large budgets degrade without losing
     assert.equal(session[1]!.tooLarge, true);
     assert.equal(session[1]!.status, "added");
     assert.ok(session.filter((patch) => !patch.tooLarge).reduce((bytes, patch) => bytes + Buffer.byteLength(patch.patch), 0) <= MAX_TOTAL_PATCH_BYTES);
+  });
+});
+
+test("image session endpoints retain A/M/D and survive reload without binary caches", async () => {
+  const firstImage = await readFile(new URL("../docs/images/diff-unified.png", import.meta.url));
+  const secondImage = await readFile(new URL("../docs/images/diff-split.png", import.meta.url));
+  await workspace(async (dir) => {
+    const added = tracker(dir);
+    await edit(added, "added.png", firstImage);
+    await edit(added, "added.png", secondImage);
+    const [creation] = await added.sessionPatches();
+    assert.equal(creation!.status, "added");
+    assert.equal(creation!.binary, true);
+    assert.equal(creation!.cumulativeFallback, undefined);
+    assert.equal(creation!.oldHash, null);
+    await rm(join(dir, "..", "snapshots"), { recursive: true });
+    const reloaded = tracker(dir);
+    reloaded.restoreFromSession({ getBranch: () => JSON.parse(JSON.stringify(added.turns().map((data) => ({ type: "custom", customType: CUSTOM_TYPE, data })))) });
+    const [fallback] = await reloaded.sessionPatches();
+    assert.equal(fallback!.status, "added");
+    assert.equal(fallback!.binary, true);
+    assert.equal(fallback!.oldMode, null);
+    assert.equal(fallback!.cumulativeFallback, true);
+    await edit(added, "added.png", null);
+    assert.deepEqual(await added.sessionPatches(), []);
+
+    await writeFile("existing.png", firstImage);
+    const existing = tracker(dir);
+    await edit(existing, "existing.png", secondImage);
+    await edit(existing, "existing.png", null);
+    assert.equal((await existing.sessionPatches())[0]!.status, "deleted");
+    await edit(existing, "existing.png", secondImage);
+    assert.equal((await existing.sessionPatches())[0]!.status, "modified");
+    await edit(existing, "existing.png", firstImage);
+    assert.deepEqual(await existing.sessionPatches(), []);
+
+    await writeFile("mixed", "before\n");
+    const mixed = tracker(dir);
+    await edit(mixed, "mixed", firstImage);
+    await edit(mixed, "mixed", "after\n");
+    const [text] = await mixed.sessionPatches();
+    assert.equal(text!.binary, undefined);
+    assert.equal(text!.cumulativeFallback, undefined);
+    assert.match(text!.patch, /-before\n\+after/);
+  });
+});
+
+test("cumulative endpoints recompute after an oversized intermediate turn", async () => {
+  await workspace(async (dir) => {
+    const t = tracker(dir);
+    await edit(t, "large", "x".repeat(MAX_PATCH_BYTES + 1));
+    await edit(t, "large", "small\n");
+    const [patch] = await t.sessionPatches();
+    assert.equal(patch!.status, "added");
+    assert.equal(patch!.tooLarge, undefined);
+    assert.equal(patch!.cumulativeFallback, undefined);
+    assert.match(patch!.patch, /\+small/);
+  });
+});
+
+test("mixed legacy mode metadata retains a labelled fallback instead of suppressing an equal-byte change", async () => {
+  await workspace(async (dir) => {
+    await writeFile("x", "before\n");
+    const t = tracker(dir);
+    await edit(t, "x", "middle\n");
+    await edit(t, "x", "before\n");
+    const entries = JSON.parse(JSON.stringify(t.turns()));
+    delete entries[0].patches[0].oldMode;
+    delete entries[0].patches[0].newMode;
+    const restored = tracker(dir);
+    restored.restoreFromSession({ getBranch: () => entries.map((data: unknown) => ({ type: "custom", customType: CUSTOM_TYPE, data })) });
+    assert.equal((await restored.sessionPatches())[0]!.cumulativeFallback, true);
+  });
+});
+
+test("executable-only changes survive dirty Git signatures, cumulative reverts, and entry reload", async () => {
+  for (const repo of [false, true]) await workspace(async (dir, git) => {
+    await writeFile("x", "dirty contents\n");
+    await chmod("x", 0o644);
+    if (repo) await git("config", "core.filemode", "true");
+    const t = tracker(dir);
+    await t.onTurnStart();
+    await t.recordFileChange("x", { fromToolEvent: true });
+    await chmod("x", 0o755);
+    await t.finalizeTurn();
+    const [mode] = t.turns()[0]!.patches;
+    assert.equal(mode!.status, "modified");
+    assert.equal(mode!.oldHash, mode!.newHash);
+    assert.equal(mode!.oldMode, "100644");
+    assert.equal(mode!.newMode, "100755");
+    assert.equal((await t.sessionPatches()).length, 1);
+    const restored = tracker(dir);
+    restored.restoreFromSession({ getBranch: () => JSON.parse(JSON.stringify(t.turns().map((data) => ({ type: "custom", customType: CUSTOM_TYPE, data })))) });
+    assert.equal((await restored.sessionPatches())[0]!.newMode, "100755");
+    await t.onTurnStart();
+    await t.recordFileChange("x", { fromToolEvent: true });
+    await chmod("x", 0o644);
+    await t.finalizeTurn();
+    assert.equal(t.turns()[1]!.patches[0]!.oldMode, "100755");
+    assert.deepEqual(await t.sessionPatches(), []);
+  }, repo);
+});
+
+test("symlinks preserve target bytes, dangling paths, and equal-content file type changes", async () => {
+  await workspace(async (dir, git) => {
+    await mkdir("sub");
+    await writeFile("sub/target", "contents must not be followed\n");
+    await symlink("target", "sub/link");
+    await symlink("missing-old", "sub/dangling");
+    await git("add", "-A");
+    await git("commit", "-qm", "links");
+    process.chdir(join(dir, "sub"));
+    const t = tracker(dir);
+    await t.onTurnStart();
+    await t.onBashStart("links", "rm link dangling; ln -s missing-new link; ln -s missing-new dangling; ln -s missing-added added");
+    await rm("link");
+    await symlink("missing-new", "link");
+    await rm("dangling");
+    await symlink("missing-new", "dangling");
+    await symlink("missing-added", "added");
+    await t.onBashEnd("links");
+    await t.finalizeTurn();
+    const patches = t.turns()[0]!.patches;
+    const link = patches.find((p) => p.file === "link")!;
+    assert.equal(link.oldMode, "120000");
+    assert.equal(link.newMode, "120000");
+    assert.match(link.patch, /-target\n/);
+    assert.match(link.patch, /\+missing-new\n/);
+    assert.ok(!link.patch.includes("contents must not be followed"));
+    const dangling = patches.find((p) => p.file === "dangling")!;
+    assert.equal(dangling.status, "modified");
+    assert.match(dangling.patch, /-missing-old\n/);
+    const added = patches.find((p) => p.file === "added")!;
+    assert.equal(added.status, "added");
+    assert.equal(added.newMode, "120000");
+
+    await writeFile("same", "target");
+    await git("add", "-A");
+    await git("commit", "-qm", "same bytes");
+    const typed = tracker(dir);
+    await typed.onTurnStart();
+    await typed.recordFileChange("same", { fromToolEvent: true });
+    await rm("same");
+    await symlink("target", "same");
+    await typed.finalizeTurn();
+    const [typeChange] = typed.turns()[0]!.patches;
+    assert.equal(typeChange!.oldHash, typeChange!.newHash);
+    assert.equal(typeChange!.oldMode, "100644");
+    assert.equal(typeChange!.newMode, "120000");
+    assert.equal((await typed.sessionPatches()).length, 1);
+  }, true);
+
+  await workspace(async (dir) => {
+    const t = tracker(dir);
+    await t.onTurnStart();
+    await t.onBashStart("links", "ln -s missing dangling; ln -s elsewhere directory-link");
+    await symlink("missing", "dangling");
+    await symlink(dir, "directory-link");
+    await t.onBashEnd("links");
+    await t.finalizeTurn();
+    const patches = t.turns()[0]!.patches;
+    assert.deepEqual(patches.map((p) => p.file), ["dangling", "directory-link"]);
+    assert.equal(patches[0]!.baselineUnknown, undefined);
+    assert.equal(patches[0]!.newMode, "120000");
+    assert.match(patches[0]!.patch, /\+missing\n/);
   });
 });

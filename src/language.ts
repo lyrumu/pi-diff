@@ -1,8 +1,25 @@
+import { visibleWidth } from "@earendil-works/pi-tui";
+
 export type Language = "en" | "zh-CN";
 export type LocalizedText = string | ((language: Language) => string);
 
 export function localize(text: LocalizedText, language: Language): string {
   return typeof text === "function" ? text(language) : text;
+}
+
+function fitFooterSegments(segments: readonly string[], maxWidth?: number): string {
+  if (maxWidth === undefined || segments.length <= 2) return segments.join(" · ");
+  let out = segments[0]!;
+  let used = visibleWidth(out);
+  for (let i = 1; i < segments.length; i++) {
+    const part = segments[i]!;
+    const nextWidth = visibleWidth(part) + 3;
+    // Always keep at least the first two segments (language + focus).
+    if (i >= 2 && used + nextWidth > maxWidth) break;
+    out += " · " + part;
+    used += nextWidth;
+  }
+  return out;
 }
 
 const en = {
@@ -13,7 +30,9 @@ const en = {
   working: "Uncommitted",
   branch: "All branch changes",
   files: "Files",
+  externalFiles: "External files",
   fileCount: (count: number) => `${count} ${count === 1 ? "file" : "files"}`,
+  moreFiles: (count: number) => `… and ${count} more ${count === 1 ? "file" : "files"}`,
   switchView: "[Switch view]",
   showFiles: "[Show files]",
   dragDivider: "↔ Drag to resize",
@@ -22,6 +41,11 @@ const en = {
   unified: "Unified view",
   split: "Split view",
   wrap: "Auto wrap",
+  foldedLines: (count: number) => `⋯ ${count} unchanged lines · Click to expand`,
+  expandContext: "[Expand all]",
+  foldContext: "[Fold context]",
+  changeProgress: (current: number | undefined, total: number) =>
+    current === undefined ? `${total} ${total === 1 ? "change" : "changes"}` : `Change ${current}/${total}`,
   noFileToSwitch: "No file to switch views",
   tooNarrow: "Diff pane too narrow; widen the terminal for split view",
   noChanges: "No file changes",
@@ -39,11 +63,31 @@ const en = {
   unavailableTotal: "No usable history; complete session total unavailable",
   emptySession: "No cumulative changes in this session",
   incompleteHistory: "History incomplete",
+  taskChanges: "This task's changes",
+  taskAborted: "Interrupted",
+  noChangesDetected: "No file changes detected",
+  noChangesLimited: "No recorded changes",
+  taskReview: "View changes  /diff last",
+  summaryRequiresUpgrade: "pi-diff: upgrade to a host with entry rendering for automatic task receipts. /diff remains available.",
+  trackingIssue: (issue: "shell" | "scan" | "capture" | "tools") => ({
+    shell: "Some shell write targets were not identified and were not included.",
+    scan: "Tracking incomplete: a workspace scan failed; some changes may be missing.",
+    capture: "A target could not be captured reliably or another write interrupted its contents.",
+    tools: "Custom tools without identifiable write events are not included.",
+  })[issue],
   loading: "Loading changes…",
   loadFailed: (error: string) => `Failed to load: ${error}`,
   requiresTui: "pi-diff requires an interactive TUI",
   error: (error: string) => `pi-diff: ${error}`,
-  footer: (fixed: boolean, focus: "tree" | "diff") => `l/L 中文 · [/] Focus: ${focus === "tree" ? "Files" : "Diff"} · Tab/Shift+Tab Scope · ${fixed ? "A/D Unified only" : "v/V Unified/Split"} · ↑↓/Wheel Scroll · j/k ${focus === "tree" ? "Files" : "Scroll"} · Esc/q Close`,
+  footer: (fixed: boolean, focus: "tree" | "diff", maxWidth?: number) => fitFooterSegments([
+    "l/L 中文",
+    `[/] Focus: ${focus === "tree" ? "Files" : "Diff"}`,
+    ...(focus === "diff" ? ["n/p Changes"] : []),
+    "Tab Scope",
+    fixed ? "A/D Unified only" : "v/V Layout",
+    `j/k ${focus === "tree" ? "Files" : "Scroll"}`,
+    "Esc/q Close",
+  ], maxWidth),
 };
 
 export const messages: Record<Language, typeof en> = {
@@ -56,7 +100,9 @@ export const messages: Record<Language, typeof en> = {
     working: "未提交",
     branch: "分支全部改动",
     files: "文件",
+    externalFiles: "项目外文件",
     fileCount: (count) => `${count} 个文件`,
+    moreFiles: (count) => `… 另有 ${count} 个文件`,
     switchView: "[切换视图]",
     showFiles: "[展开文件树]",
     dragDivider: "↔ 拖动调整宽度",
@@ -65,6 +111,10 @@ export const messages: Record<Language, typeof en> = {
     unified: "合并视图",
     split: "拆分视图",
     wrap: "自动换行",
+    foldedLines: (count) => `⋯ 已折叠 ${count} 行未修改内容 · 点击展开`,
+    expandContext: "[展开全部]",
+    foldContext: "[折叠上下文]",
+    changeProgress: (current, total) => current === undefined ? `${total} 处改动` : `改动 ${current}/${total}`,
     noFileToSwitch: "没有可切换的文件",
     tooNarrow: "右侧宽度不足，请拉宽终端后切换拆分视图",
     noChanges: "没有文件改动",
@@ -82,10 +132,30 @@ export const messages: Record<Language, typeof en> = {
     unavailableTotal: "没有可用的历史改动，无法展示完整累计",
     emptySession: "当前会话没有累计改动",
     incompleteHistory: "历史记录不完整",
+    taskChanges: "本次任务变更",
+    taskAborted: "任务已中止",
+    noChangesDetected: "未检测到文件变更",
+    noChangesLimited: "没有已记录的变更",
+    taskReview: "查看变更  /diff last",
+    summaryRequiresUpgrade: "pi-diff：自动任务摘要需要支持记录渲染的宿主。/diff 仍可使用。",
+    trackingIssue: (issue) => ({
+      shell: "部分 Shell 写入目标无法识别，未收录未确认的文件。",
+      scan: "追踪不完整：目录扫描失败，可能遗漏变更。",
+      capture: "部分目标无法可靠捕获，或两次写入之间发生了内容冲突。",
+      tools: "缺少可识别写入事件的自定义工具未计入任务。",
+    })[issue],
     loading: "正在加载改动…",
     loadFailed: (error) => `加载失败：${error}`,
     requiresTui: "pi-diff 需要在交互式 TUI 中使用",
     error: (error) => `pi-diff：${error}`,
-    footer: (fixed, focus) => `l/L English · [/] 焦点：${focus === "tree" ? "文件树" : "内容"} · Tab/Shift+Tab 范围 · ${fixed ? "A/D 仅合并" : "v/V 合并/拆分"} · ↑↓/滚轮 滚动 · j/k ${focus === "tree" ? "文件" : "滚动"} · Esc/q 关闭`,
+    footer: (fixed, focus, maxWidth) => fitFooterSegments([
+      "l/L English",
+      `[/] 焦点：${focus === "tree" ? "文件树" : "内容"}`,
+      ...(focus === "diff" ? ["n/p 跳转"] : []),
+      "Tab 范围",
+      fixed ? "A/D 仅合并" : "v/V 布局",
+      `j/k ${focus === "tree" ? "文件" : "滚动"}`,
+      "Esc/q 关闭",
+    ], maxWidth),
   },
 };

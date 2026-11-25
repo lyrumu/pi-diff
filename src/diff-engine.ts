@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { formatPatch, structuredPatch } from "diff";
 
 /**
@@ -128,6 +129,7 @@ export const chunksByFile = (patch: Patch, fallback: (index: number) => string |
 
 /** Status of a changed file, mirroring opencode `FileStatus["status"]`. */
 export type FileStatus = "added" | "modified" | "deleted";
+export type FileMode = "100644" | "100755" | "120000";
 
 /**
  * A single changed-file patch for one scope (turn / session / git). The
@@ -135,7 +137,7 @@ export type FileStatus = "added" | "modified" | "deleted";
  * content-addressed cache hints for the session-cumulative recompute.
  */
 export interface FilePatch {
-  /** Project-relative posix path. */
+  /** Workspace-relative posix path, or an absolute path for external files. */
   file: string;
   status: FileStatus;
   /** Unified diff text; empty for binary / capped files. */
@@ -156,11 +158,14 @@ export interface FilePatch {
   oldHash?: string | null;
   /** sha256 of new-side bytes; null = file does not exist on the new side. */
   newHash?: string | null;
+  /** Git file modes; null = absent side, undefined = unknown/legacy record. */
+  oldMode?: FileMode | null;
+  newMode?: FileMode | null;
 }
 
-/** Detect binary content the way git does: a NUL byte anywhere in the buffer. */
+/** Avoid lossy UTF-8 decoding as well as NUL-containing binary content. */
 export function isBinary(content: Buffer): boolean {
-  return content.includes(0);
+  return content.includes(0) || !isUtf8(content);
 }
 
 /**
@@ -172,7 +177,7 @@ export function makeFilePatch(
   file: string,
   oldContent: Buffer | null,
   newContent: Buffer | null,
-  opts: { oldHash?: string | null; newHash?: string | null; baselineUnknown?: boolean } = {},
+  opts: { oldHash?: string | null; newHash?: string | null; baselineUnknown?: boolean; oldMode?: FileMode | null; newMode?: FileMode | null } = {},
 ): FilePatch {
   const status: FileStatus =
     oldContent === null ? "added" : newContent === null ? "deleted" : "modified";
@@ -186,6 +191,8 @@ export function makeFilePatch(
     newHash: opts.newHash ?? null,
   };
   if (opts.baselineUnknown) base.baselineUnknown = true;
+  if (opts.oldMode !== undefined) base.oldMode = opts.oldMode;
+  if (opts.newMode !== undefined) base.newMode = opts.newMode;
 
   const binary = (oldContent !== null && isBinary(oldContent)) || (newContent !== null && isBinary(newContent));
   if (binary) {

@@ -4,7 +4,8 @@ import {
   allExpandedFileTreeDirectories, buildFileTree, fileTreeFileSelection,
   flattenFileTree, movePatchFileIndex, orderedPatchFileIndexes, toggleFileTreeDirectory, type FileTreeRow,
 } from "./file-tree-utils.ts";
-import { displayText, fit } from "./text.ts";
+import { displayText, fit, fitEllipsis, safeFg } from "./text.ts";
+import { messages, type Language } from "../language.ts";
 
 /** Tree state and rendering; patch selection remains owned by DiffScreen. */
 export class FileTree {
@@ -72,13 +73,14 @@ export class FileTree {
     this.revealSelection = false;
   }
 
-  render(width: number, height: number, theme: Theme, focused: boolean, fileIndex: number | undefined): string[] {
+  render(width: number, height: number, theme: Theme, focused: boolean, fileIndex: number | undefined, language: Language = "en"): string[] {
     this.top = Math.max(0, Math.min(this.top, this.rows.length - height));
     if (this.revealSelection) {
       this.top = Math.min(this.top, this.selected);
       if (this.selected >= this.top + height) this.top = this.selected - height + 1;
       this.revealSelection = false;
     }
+    const rail = safeFg(theme, "borderMuted", "muted", "│ ");
     return Array.from({ length: height }, (_, offset) => {
       const index = this.top + offset;
       const row = this.rows[index];
@@ -86,13 +88,15 @@ export class FileTree {
       const status = row.fileIndex === undefined ? undefined : this.files[row.fileIndex]?.status;
       const color = status === "added" ? "success" : status === "deleted" ? "error" : "muted";
       const selected = focused ? index === this.selected : row.fileIndex !== undefined && row.fileIndex === fileIndex;
-      const prefix = theme.fg(selected ? "accent" : "muted", selected ? "› " : "  ");
-      const indent = "│ ".repeat(Math.max(0, Math.min(row.depth, Math.floor((width - 8) / 2))));
-      const marker = row.kind === "directory" ? (this.expanded.has(row.id) ? "▾ " : "▸ ") : "≡ ";
-      const label = `${indent}${marker}${displayText(row.name)}${row.kind === "directory" ? "/" : ""}`;
-      const name = selected ? theme.bold(theme.fg("accent", label)) : label;
+      const prefix = theme.fg(selected && focused ? "accent" : "muted", selected ? "› " : "  ");
+      const indent = rail.repeat(Math.max(0, Math.min(row.depth, Math.floor((width - 6) / 2))));
+      const marker = row.kind === "directory" ? (this.expanded.has(row.id) ? "▾ " : "▸ ") : "";
+      const raw = `${marker}${displayText(row.externalRoot ? messages[language].externalFiles : row.name)}${row.kind === "directory" ? "/" : ""}`;
+      const name = selected
+        ? (focused ? theme.bold(theme.fg("accent", raw)) : raw)
+        : row.kind === "directory" ? theme.fg("muted", raw) : raw;
       const badge = theme.fg(color, status === "added" ? "A" : status === "deleted" ? "D" : status === "modified" ? "M" : " ");
-      const line = fit(prefix + badge + " " + name, width);
+      const line = fitEllipsis(prefix + badge + " " + indent + name, width);
       return selected ? theme.bg("selectedBg", line) : line;
     });
   }

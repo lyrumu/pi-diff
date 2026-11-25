@@ -1,3 +1,5 @@
+import { isAbsolute } from "node:path"
+
 export type FileTreeItem = {
   readonly file: string
   readonly status?: "added" | "deleted" | "modified"
@@ -11,6 +13,7 @@ export type FileTreeNode = {
   readonly depth: number
   readonly kind: "directory" | "file"
   readonly fileIndex?: number
+  readonly externalRoot?: boolean
 }
 
 export type FileTree = {
@@ -24,6 +27,7 @@ export type FileTreeRow = {
   readonly kind: "directory" | "file"
   readonly name: string
   readonly fileIndex?: number
+  readonly externalRoot?: boolean
 }
 
 export function buildFileTree(files: readonly FileTreeItem[]): FileTree {
@@ -32,8 +36,10 @@ export function buildFileTree(files: readonly FileTreeItem[]): FileTree {
   const directoryByPath = new Map<string, number>()
 
   files.forEach((file, fileIndex) => {
-    const segments = file.file.split("/").filter(Boolean)
+    const external = isAbsolute(file.file)
+    const segments = (external && process.platform === "win32" ? file.file.replaceAll("\\", "/") : file.file).split("/").filter(Boolean)
     if (segments.length === 0) return
+    if (external) segments.unshift("External files")
 
     const parent = segments.slice(0, -1).reduce(
       (state, segment) => {
@@ -46,11 +52,12 @@ export function buildFileTree(files: readonly FileTreeItem[]): FileTree {
           parent: state.id,
           depth: state.depth,
           kind: "directory",
+          ...(external && state.depth === 0 ? { externalRoot: true } : {}),
         })
         directoryByPath.set(directoryPath, id)
         return { id, path: directoryPath, depth: state.depth + 1 }
       },
-      { id: undefined as number | undefined, path: "", depth: 0 },
+      { id: undefined as number | undefined, path: external ? "\0external" : "", depth: 0 },
     )
 
     addFileTreeNode(nodes, roots, {
@@ -91,6 +98,7 @@ export function flattenFileTree(tree: FileTree, expanded?: ReadonlySet<number>):
       kind: node.kind,
       name: chain.map((item) => item.name).join("/"),
       fileIndex: node.fileIndex,
+      ...(node.externalRoot ? { externalRoot: true } : {}),
     })
     if (!expanded || expanded.has(node.id)) last.children.forEach((child) => visit(child, depth + 1))
   }
@@ -100,6 +108,7 @@ export function flattenFileTree(tree: FileTree, expanded?: ReadonlySet<number>):
 
 function collapsedFileTreeDirectoryChain(tree: FileTree, id: number): FileTreeNode[] {
   const node = tree.nodes[id]!
+  if (node.externalRoot) return [node]
   const child = node.children.length === 1 ? tree.nodes[node.children[0]!] : undefined
   if (child?.kind !== "directory") return [node]
   return [node, ...collapsedFileTreeDirectoryChain(tree, child.id)]

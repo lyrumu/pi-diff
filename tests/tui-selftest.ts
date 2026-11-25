@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
 import { test } from "node:test";
-import { Theme } from "@earendil-works/pi-coding-agent";
+import { initTheme, Theme } from "@earendil-works/pi-coding-agent";
 import { sliceByColumn, stripTerminalSequences, TuiAltScreen, visibleWidth, type Component, type Terminal, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { makeFilePatch, type FilePatch } from "../src/diff-engine.ts";
 import { buildFileTree, flattenFileTree, toggleFileTreeDirectory } from "../src/tui/file-tree-utils.ts";
@@ -63,6 +63,9 @@ test("l and L switch language in place while brackets focus the diff", () => {
   screen.handleInput("[");
   screen.handleInput("j");
   screen.handleInput("]");
+  screen.render(160);
+  // Click the fold row (row 4 in the diff pane) to expand context without a shortcut.
+  screen.handleMouse(mouse(50, 4));
   screen.handleInput("v");
   screen.handleInput("\x1b[6~");
   screen.handleInput("[");
@@ -120,6 +123,8 @@ test("j/k follow bracket focus to navigate files or scroll the diff in narrow an
     screen.handleInput("j");
     assertFile("src/b.txt");
     screen.handleInput("]");
+    screen.render(width);
+    screen.handleMouse(mouse(width < 90 ? 5 : 50, 4, { width }));
     const beforeScroll = screen.render(width);
     screen.handleInput("j");
     assert.notDeepEqual(screen.render(width).slice(3, -1), beforeScroll.slice(3, -1), "] makes j scroll instead of changing files");
@@ -133,8 +138,8 @@ test("j/k follow bracket focus to navigate files or scroll the diff in narrow an
     screen.handleInput("j");
     assert.deepEqual(screen.render(width), bottom, "scrolling down clamps at the last row without changing files");
     const beforeRemovedKeys = screen.render(width);
-    for (const key of ["h", "n", "p"]) screen.handleInput(key);
-    assert.deepEqual(screen.render(width), beforeRemovedKeys, "old bindings are removed");
+    screen.handleInput("h");
+    assert.deepEqual(screen.render(width), beforeRemovedKeys, "the old h binding is removed");
     screen.setData("Empty", []);
     for (const key of ["j", "k", "[", "]"]) screen.handleInput(key);
     frame(screen, width, 24);
@@ -150,7 +155,7 @@ test("both languages render honest placeholders, fixed layouts and correctly siz
       [{ ...patch("large", "a", "b"), tooLarge: true }, text.tooLarge],
       [{ ...patch("deleted", "a", null), baselineUnknown: true }, text.deletedUnknown],
       [{ ...patch("no-patch", "a", "b"), patch: "" }, text.noPatch],
-      [{ ...patch("metadata", "a", "b"), patch: "diff --git a/metadata b/metadata\nold mode 100644\nnew mode 100755\n" }, text.noTextChanges],
+      [{ ...patch("metadata", "a", "b"), patch: "diff --git a/metadata b/metadata\nold mode 100644\nnew mode 100755\n" }, "new mode 100755"],
       [{ ...patch("unknown", "a", "b"), baselineUnknown: true }, text.baselineUnknown],
       [{ ...patch("fallback", "a", "b"), cumulativeFallback: true }, text.cumulativeFallback],
     ];
@@ -253,7 +258,7 @@ test("status badges stay left of clipped file names at a fixed column while resi
       for (const status of badges) {
         const line = rows.find((line) => line[2] === status)!;
         assert.equal(visibleWidth(line.slice(0, line.indexOf(status))), 2);
-        assert.ok(line.indexOf(status) < line.indexOf("≡"));
+        if (status === "A") assert.ok(line.includes("…"), "long clipped filenames end with ellipsis");
       }
       frame(screen, width, 24);
     };
@@ -302,6 +307,28 @@ test("scope totals include every file and update when the scope changes", () => 
   assert.match(stripTerminalSequences(header()), /0 files\s+\+0 -0/);
 });
 
+test("wrapped tracking notices leave scope counts, the layout button and mouse boundaries intact", () => {
+  const ui = host();
+  ui.terminal.rows = 24;
+  const notice = "Some shell write targets were not identified and were not included. Custom tools without identifiable write events are not included.";
+  const screen = new DiffScreen(ui, theme(), "Last turn", [patch("change.txt", "old\n", "new\n")], () => {}, { notice });
+  for (const width of [80, 100, 120, 160]) {
+    ui.terminal.columns = width;
+    const lines = screen.render(width).map(stripTerminalSequences);
+    assert.equal(lines.length, 24);
+    assert.match(lines[0]!, /Last turn · 1 file\s+\+1 -1\s+\[Switch view\]/);
+    assert.ok(lines.slice(1, -1).map((line) => line.trim()).join(" ").includes(notice));
+    assert.match(lines.at(-1)!, /Focus: Diff/);
+  }
+  const width = 160;
+  const height = 24;
+  const bottomNotice = screen.render(width).map(stripTerminalSequences).findIndex((line) => line.includes("Some shell"));
+  assert.ok(!screen.handleMouse(mouse(39, bottomNotice, { width, height, type: "press" })).capture);
+  const button = stripTerminalSequences(screen.render(width)[0]!).indexOf("[Switch view]");
+  screen.handleMouse(mouse(button, 0, { width, height }));
+  assert.match(stripTerminalSequences(screen.render(width)[2]!), /Unified view/);
+});
+
 test("selected tree rows keep a full-width theme background across focus, navigation and mouse selection", () => {
   for (const light of [false, true]) for (const width of [40, 90, 160]) {
     const ui = host();
@@ -344,15 +371,15 @@ test("unified/split line numbers pair unequal replacements, multiple hunks and n
   };
   const view = new PatchDiff(file);
   const unified = plain(view.renderViewport(80, view.rowCount(80, "unified"), 0, "unified", theme()));
-  assert.match(unified, /3\s+-old1/);
-  assert.match(unified, /4\s+\+new2/);
-  assert.match(unified, /100\s+-tail/);
+  assert.match(unified, /3\s+- old1/);
+  assert.match(unified, /4\s+\+ new2/);
+  assert.match(unified, /100\s+- tail/);
   const split = plain(view.renderViewport(80, view.rowCount(80, "split"), 0, "split", theme()));
-  assert.match(split, /3 -old1[^\n]*│\s*3 \+new1/);
-  assert.match(split, /4 -old2[^\n]*│\s*4 \+new2/);
-  assert.match(split, /│\s*5 \+new3/);
+  assert.match(split, /3 - old1[^\n]*│\s*3 \+ new1/);
+  assert.match(split, /4 - old2[^\n]*│\s*4 \+ new2/);
+  assert.match(split, /│\s*5 \+ new3/);
   assert.match(split, /No newline at end of file/);
-  assert.match(split, /100 -tail[^\n]*│\s*101 \+end/);
+  assert.match(split, /100 - tail[^\n]*│\s*101 \+ end/);
   assert.ok(view.rowCount(80, "split") < view.rowCount(80, "unified"));
   assert.equal(new PatchDiff(patch("new", null, "new\n")).effectiveView("split"), "unified");
 });
@@ -381,6 +408,33 @@ test("binary, capped, baseline-unknown, empty and metadata-only patches show hon
   assert.match(frame(fallback, 160, 24), /Showing last turn only/);
   const deleted = new DiffScreen(ui, theme(), "Session", [{ ...patch("gone", "old\n", null), baselineUnknown: true }], () => {});
   assert.match(frame(deleted, 160, 24), /File deleted; previous contents unknown/);
+});
+
+test("mode changes render for session and native Git patches alongside binary notices", () => {
+  const contents = Buffer.from("same\n");
+  const files: FilePatch[] = [
+    makeFilePatch("script", contents, contents, { oldMode: "100644", newMode: "100755" }),
+    makeFilePatch("link", contents, contents, { oldMode: "100644", newMode: "120000" }),
+    { ...patch("native", "same\n", "same\n"), patch: "diff --git a/native b/native\nold mode 100644\nnew mode 100755\n" },
+    makeFilePatch("binary", Buffer.from([0, 1]), Buffer.from([0, 2]), { oldMode: "100644", newMode: "100755" }),
+  ];
+  for (const language of ["en", "zh-CN"] as const) for (const view of ["unified", "split"] as const) for (const file of files) {
+    const diff = new PatchDiff(file, language);
+    const lines = diff.renderViewport(40, diff.rowCount(40, view), 0, view, theme());
+    const rendered = plain(lines);
+    assert.ok(lines.every((line) => visibleWidth(line) <= 40));
+    assert.match(rendered, /old mode 100644/);
+    assert.match(rendered, file.file === "link" ? /new mode 120000/ : /new mode 100755/);
+    assert.ok(!rendered.includes(messages[language].noTextChanges));
+    assert.ok(!rendered.includes(messages[language].noPatch));
+    if (file.binary) {
+      assert.ok(rendered.includes(messages[language].binary));
+      assert.equal(diff.rowCount(40, view), 3);
+      assert.ok(plain(diff.renderViewport(40, 1, 2, view, theme())).includes(messages[language].binary));
+    }
+  }
+  const binary = new PatchDiff(makeFilePatch("image", null, Buffer.from([0, 1])));
+  assert.equal(binary.rowCount(40, "unified"), 1, "binary placeholders without metadata remain one row");
 });
 
 test("keyboard layout/focus/navigation, CJK wrapping and resize never overflow", () => {
@@ -433,7 +487,7 @@ test("compact diff uses the full width while wide layouts keep their insets", ()
       if (width < 90) {
         assert.match(stripTerminalSequences(lines[1]!), /^file.txt/);
         screen.handleInput("[");
-        assert.match(frame(screen, width, 24), /M ≡ file.txt/);
+        assert.match(frame(screen, width, 24), /M file.txt/);
         screen.handleInput("]");
         screen.handleMouse(mouse(0, 3, { width, type: "wheel", wheelDelta: 3 }));
         const scrolled = screen.render(width);
@@ -611,6 +665,8 @@ test("divider dragging clamps pane widths without changing focus, selection, scr
     screen.handleInput("[");
     screen.handleInput("j");
     screen.handleInput("]");
+    screen.render(width);
+    screen.handleMouse(mouse(50, 4, { width }));
     for (let i = 0; i < 5; i++) screen.handleInput("j");
     screen.handleInput("[");
     const render = () => screen.render(width).map(stripTerminalSequences);
@@ -697,6 +753,8 @@ test("dragging to the left edge hides the tree and preserves selection, scroll a
     screen.handleInput("[");
     screen.handleInput("j");
     screen.handleInput("]");
+    screen.render(width);
+    screen.handleMouse(mouse(50, 4, { width }));
     for (let i = 0; i < 5; i++) screen.handleInput("j");
     const startWidth = treePaneWidth(render()[1]!);
     screen.handleMouse(mouse(startWidth, 8, { width, type: "press" }));
@@ -1021,7 +1079,7 @@ test("scope keys are separate from layout; mouse changes layout, directories and
   ui.terminal.columns = 60;
   screen.handleInput("["); frame(screen, 60, 24);
   screen.handleMouse(mouse(4, 2, {width: 60}));
-  assert.match(frame(screen, 60, 24), /\+new/);
+  assert.match(frame(screen, 60, 24), /\+ new/);
 });
 
 test("mouse scrolling and hit testing work through actual pi SGR overlay routing", () => {
@@ -1056,28 +1114,28 @@ test("mouse scrolling and hit testing work through actual pi SGR overlay routing
 
 test("soft wrapping preserves every space, CJK grapheme and original line number", () => {
   const text = "    abc    def      ";
-  const width = 9;
+  const width = 10;
   const view = new PatchDiff(patch("spaces.txt", null, text + "\n"));
   const count = view.rowCount(width, "unified");
   const lines = view.renderViewport(width, count, 0, "unified", theme()).map(stripTerminalSequences);
-  const firstBody = lines.findIndex((line) => /^\s+1 \+/.test(line));
+  const firstBody = lines.findIndex((line) => /^\s+1 \+ /.test(line));
   assert.ok(firstBody > 0, "hunk headers may also wrap in tiny panes");
   assert.equal(count, firstBody + Math.ceil(text.length / 4));
-  assert.equal(lines.slice(firstBody).map((line) => line.slice(5)).join("").slice(0, text.length), text);
-  for (const line of lines.slice(firstBody + 1)) assert.match(line, /^\s{4}↳/);
+  assert.equal(lines.slice(firstBody).map((line) => line.slice(6)).join("").slice(0, text.length), text);
+  for (const line of lines.slice(firstBody + 1)) assert.match(line, /^\s{4}↳ /);
   const unicode = "A👨‍👩‍👧‍👦e\u0301中🇨🇳Z";
   const wide = new PatchDiff(patch("unicode", null, unicode + "\n"));
-  const wrapped = wide.renderViewport(8, wide.rowCount(8, "unified"), 0, "unified", theme()).map(stripTerminalSequences);
-  const unicodeBody = wrapped.findIndex((line) => /^\s+1 \+/.test(line));
-  assert.deepEqual(wrapped.slice(unicodeBody).map((line) => line.slice(5)), ["A👨‍👩‍👧‍👦", "e\u0301中", "🇨🇳Z"]);
-  assert.ok(wrapped.every((line) => visibleWidth(line) === 8));
+  const wrapped = wide.renderViewport(9, wide.rowCount(9, "unified"), 0, "unified", theme()).map(stripTerminalSequences);
+  const unicodeBody = wrapped.findIndex((line) => /^\s+1 \+ /.test(line));
+  assert.deepEqual(wrapped.slice(unicodeBody).map((line) => line.slice(6)), ["A👨‍👩‍👧‍👦", "e\u0301中", "🇨🇳Z"]);
+  assert.ok(wrapped.every((line) => visibleWidth(line) === 9));
 });
 
 test("split wrapping aligns unequal sides; changed backgrounds fill only their own visual rows", () => {
   const old = "A".repeat(32);
   const next = "B".repeat(7);
   const view = new PatchDiff(patch("pair", old + "\ncontext\n", next + "\ncontext\n"));
-  const width = 25;
+  const width = 28;
   const count = view.rowCount(width, "split");
   for (const light of [false, true]) {
     const current = theme(light);
@@ -1085,10 +1143,10 @@ test("split wrapping aligns unequal sides; changed backgrounds fill only their o
     const lines = raw.map(stripTerminalSequences);
     const context = lines.findIndex((line) => line.includes("context"));
     assert.ok(context > 2);
-    assert.match(lines[1]!, /1 -A[^│]+│1 \+B/);
-    assert.match(lines[2]!, /^\s+↳A/);
-    assert.ok(!lines[2]!.slice(13).trim(), "short new side pads until the old side finishes");
-    assert.match(lines[context]!, /2  context\s+│2  context/);
+    assert.match(lines[1]!, /1 - A[^│]+│ 1 \+ B/);
+    assert.match(lines[2]!, /^\s+↳ A/);
+    assert.ok(!lines[2]!.slice(15).trim(), "short new side pads until the old side finishes");
+    assert.match(lines[context]!, /2   context\s+│ 2   context/);
     assert.ok(raw[1]!.includes(current.getBgAnsi("toolSuccessBg")));
     assert.ok(raw[1]!.includes(current.getBgAnsi("toolErrorBg")));
     assert.ok(!raw[2]!.includes(current.getBgAnsi("toolSuccessBg")));
@@ -1180,12 +1238,113 @@ test("resize and layout changes anchor the visible source character and clamp th
   assert.ok(!frame(screen, 160, 8).includes("[→]"));
 });
 
+test("long files fold around changes, expand only by click, and jump with lead-in context and progress", () => {
+  const ui = host();
+  ui.terminal.rows = 12;
+  const original = Array.from({ length: 3600 }, (_, i) => `line ${i + 1}`);
+  const updated = original.slice();
+  updated[400] = "FIRST CHANGE";
+  updated[401] = "CONTIGUOUS CHANGE";
+  updated[1600] = "MIDDLE CHANGE " + "x".repeat(160);
+  updated[3599] = "LAST CHANGE";
+  const file = patch("long.txt", original.join("\n") + "\n", updated.join("\n") + "\n");
+  const screen = new DiffScreen(ui, theme(), "Last turn", [file], () => {});
+  const render = () => screen.render(ui.terminal.columns).map(stripTerminalSequences);
+  const body = () => render().slice(3, -1).join("\n");
+  const clickContextButton = (width = ui.terminal.columns) => {
+    const line = render()[2]!;
+    const label = line.includes("[Expand all]") ? "[Expand all]" : line.includes("[Fold context]") ? "[Fold context]"
+      : line.includes("[展开全部]") ? "[展开全部]" : "[折叠上下文]";
+    const col = visibleWidth(line.slice(0, line.indexOf(label)));
+    screen.handleMouse(mouse(col, 2, { width, height: ui.terminal.rows }));
+  };
+
+  assert.match(render()[4]!, /397 unchanged lines · Click to expand/);
+  assert.match(render()[5]!, /398   line 398/);
+  assert.match(render()[2]!, /3 changes/);
+  assert.match(render().at(-1)!, /n\/p Changes/);
+  // Pressing c no longer toggles context folding.
+  const beforeC = render();
+  screen.handleInput("c");
+  assert.deepEqual(render(), beforeC, "c shortcut is removed");
+  screen.handleInput("l");
+  assert.match(render()[4]!, /已折叠 397 行未修改内容 · 点击展开/);
+  screen.handleInput("l");
+  screen.handleInput("n");
+  assert.match(render()[2]!, /Change 1\/3/);
+  assert.match(body(), /398   line 398[\s\S]*401 \+ FIRST CHANGE[\s\S]*402 \+ CONTIGUOUS CHANGE/, "n jump includes lead-in context");
+  screen.handleInput("n");
+  assert.match(render()[2]!, /Change 2\/3/);
+  assert.match(body(), /1601 \+ MIDDLE CHANGE/);
+  // Click the metadata button to expand all folds while keeping change 2 visible.
+  clickContextButton();
+  assert.match(body(), /1601 \+ MIDDLE CHANGE/);
+  assert.match(render()[2]!, /\[Fold context\]/);
+  screen.handleInput("n");
+  assert.match(render()[2]!, /Change 3\/3/);
+  assert.match(body(), /3600 \+ LAST CHANGE/);
+  const atLast = render();
+  screen.handleInput("n");
+  assert.deepEqual(render(), atLast, "the last jump does not wrap");
+  screen.handleInput("p");
+  assert.match(render()[2]!, /Change 2\/3/);
+  assert.match(body(), /1601 \+ MIDDLE CHANGE/);
+  screen.handleInput("v");
+  ui.terminal.columns = 60;
+  assert.match(body(), /1601\s+- line 1601/);
+  screen.handleInput("p");
+  assert.match(body(), /401\s+- line 401/);
+  const atFirst = render();
+  screen.handleInput("p");
+  assert.deepEqual(render(), atFirst, "the first jump does not wrap");
+  screen.handleInput("\x1b[H");
+  screen.handleMouse(mouse(0, 3, { width: 60, height: 12, type: "wheel", wheelDelta: 100 }));
+  assert.match(render()[3]!, /100\s+line 100/);
+  clickContextButton(60);
+  assert.match(render()[3]!, /397 unchanged lines/, "refolding maps hidden source text to its fold marker");
+  // Clicking the fold row itself expands just that block.
+  screen.handleMouse(mouse(5, 3, { width: 60, height: 12 }));
+  assert.match(render()[3]!, /1\s+line 1/, "clicking a fold row expands that block in place");
+  assert.match(render()[2]!, /\[Expand all\]/, "other folds stay collapsed until clicked or expanded all");
+});
+
+test("jumping treats newline markers as part of a replacement and works across native hunks", () => {
+  const file: FilePatch = {
+    ...patch("native.txt", "old\n", "new\n"),
+    patch: "@@ -2 +2 @@\n-old\n\\ No newline at end of file\n+new\n@@ -70 +70,0 @@\n-removed\n",
+  };
+  const view = new PatchDiff(file);
+  const current = theme();
+  for (const layout of ["unified", "split"] as const) {
+    const width = 110;
+    view.rowCount(width, layout);
+    const first = view.adjacentChange(0, 1)!;
+    const second = view.adjacentChange(first, 1)!;
+    assert.match(plain(view.renderViewport(width, 1, first, layout, current)), /2\s+- old/);
+    assert.match(plain(view.renderViewport(width, 1, second, layout, current)), /70\s+- removed/);
+    assert.equal(view.adjacentChange(second, -1), first);
+    assert.equal(view.adjacentChange(second, 1), undefined);
+  }
+});
+
+test("folded trailing context keeps the source line named by the no-newline marker", () => {
+  const context = Array.from({ length: 14 }, (_, i) => ` context ${i + 1}\n`).join("");
+  const file = patch("trailing.txt", "old\n", "new\n");
+  const view = new PatchDiff({
+    ...file,
+    patch: "@@ -1,15 +1,15 @@\n-old\n+new\n" + context + "\\ No newline at end of file\n",
+  });
+  const lines = plain(view.renderViewport(80, view.rowCount(80, "unified"), 0, "unified", theme()));
+  assert.match(lines, /10 unchanged lines/);
+  assert.match(lines, /15\s+15\s+context 14[^\n]*\n\\ No newline at end of file/);
+});
+
 test("a huge single ASCII line uses compact wrapping and only paints visible virtual chunks", () => {
   const text = "x".repeat(1_000_000) + "TAIL";
   const view = new PatchDiff(patch("huge", null, text + "\n"));
   const start = performance.now();
   const rows = view.rowCount(20, "unified");
-  assert.equal(rows, 1 + Math.ceil(text.length / 15));
+  assert.equal(rows, 1 + Math.ceil(text.length / 14));
   const current = theme();
   let painted = 0;
   const fg = current.fg.bind(current);
@@ -1195,4 +1354,94 @@ test("a huge single ASCII line uses compact wrapping and only paints visible vir
   assert.ok(painted <= VIRTUAL_CHUNK_LINES);
   assert.deepEqual(view.renderViewport(20, 4, rows - 4, "unified", current), tail);
   assert.ok(performance.now() - start < 5000);
+});
+
+test("intra-line word emphasis and syntax highlighting preserve wrapping, alignment and backgrounds", () => {
+  initTheme("dark");
+  const file = patch("demo.ts", "const greeting = \"hello world\";\nconst kept = 1;\n", "const greeting = \"hello pi\";\nconst kept = 1;\n");
+  const view = new PatchDiff(file);
+  for (const light of [false, true]) for (const layout of ["unified", "split"] as const) {
+    const current = theme(light);
+    const width = layout === "split" ? 90 : 70;
+    const rows = view.renderViewport(width, view.rowCount(width, layout), 0, layout, current);
+    assert.ok(rows.every((line) => visibleWidth(line) === width));
+    const joined = rows.join("\n");
+    // Intra-line emphasis mixes an extra background ANSI on changed spans.
+    const bgMatches = new Set(joined.match(/\x1b\[48;2;\d+;\d+;\d+m/g) ?? []);
+    assert.ok(bgMatches.size >= 4, `expected row + emphasis backgrounds for ${layout} light=${light}`);
+    // Syntax highlighting adds foreground token spans without altering plain text.
+    assert.match(plain(rows), /const greeting = "hello world";/);
+    assert.match(plain(rows), /const greeting = "hello pi";/);
+  }
+  // Largely unrelated replacement lines and rewritten CJK paragraphs skip noisy patchy emphasis.
+  const unrelated = new PatchDiff(patch("plain.txt", "alpha beta gamma\n", "12345 67890 zzzzz\n"));
+  const plainRows = unrelated.renderViewport(60, unrelated.rowCount(60, "unified"), 0, "unified", theme());
+  const plainBgs = new Set(plainRows.join("\n").match(/\x1b\[48;2;\d+;\d+;\d+m/g) ?? []);
+  assert.equal(plainBgs.size, 2, "only base added/removed backgrounds are emitted for unrelated lines");
+  const rewrittenCjk = new PatchDiff(patch(
+    "doc.md",
+    "本期维持现有边界。后续如支持外部文件，应扩展所有已知目标使用的同一个 recordFileChange 入口，不增加旁路扫描器。\n",
+    "2026-11-09 新任务已授权并实现外部明确目标：继续使用同一个 recordFileChange 入口；edit/write 执行前捕获，并补充保守识别的 shell 字面量文件目标。未知脚本的外部写入仍不保证捕获，不增加全盘扫描或进程监控。具体行为与验收见 PLAN.md 的 D52-D54。以下最小方案保留为原始设计背景。\n",
+  ));
+  const rewrittenRows = rewrittenCjk.renderViewport(90, rewrittenCjk.rowCount(90, "unified"), 0, "unified", theme(true));
+  const rewrittenBgs = new Set(rewrittenRows.join("\n").match(/\x1b\[48;2;\d+;\d+;\d+m/g) ?? []);
+  assert.equal(rewrittenBgs.size, 2, "rewritten CJK paragraphs must not produce patchy checkerboard emphasis");
+  // Focused in-place CJK edits still get clean emphasis.
+  const focusedCjk = new PatchDiff(patch(
+    "doc.md",
+    "当前规则：任务仅收录明确写入目标，不扫描整个目录。\n",
+    "当前规则：任务仅收录 Pi 明确写入目标，不扫描整个工作区目录。\n",
+  ));
+  const focusedRows = focusedCjk.renderViewport(90, focusedCjk.rowCount(90, "unified"), 0, "unified", theme(true));
+  const focusedBgs = new Set(focusedRows.join("\n").match(/\x1b\[48;2;\d+;\d+;\d+m/g) ?? []);
+  assert.ok(focusedBgs.size >= 3, "focused CJK edits retain clean intra-line emphasis");
+});
+
+test("switching files remembers scroll position and expanded folds within one scope and resets on setData", () => {
+  const ui = host();
+  ui.terminal.rows = 12;
+  const contentA = Array.from({ length: 60 }, (_, i) => `alpha ${i + 1}\n`).join("");
+  const contentB = Array.from({ length: 60 }, (_, i) => `beta ${i + 1}\n`).join("");
+  const files = [
+    patch("a.txt", contentA, contentA + "A_END\n"),
+    patch("b.txt", contentB, contentB + "B_END\n"),
+  ];
+  const screen = new DiffScreen(ui, theme(), "Scope", files, () => {});
+  // Expand fold on a.txt by clicking row 4, then scroll down.
+  screen.render(160);
+  screen.handleMouse(mouse(50, 4, { height: 12 }));
+  for (let i = 0; i < 8; i++) screen.handleInput("j");
+  const rememberedA = plain(screen.render(160));
+  assert.match(rememberedA, /alpha 8/);
+  // Switch to b.txt (starts folded at top).
+  screen.handleInput("[");
+  screen.handleInput("j");
+  screen.handleInput("]");
+  assert.match(plain(screen.render(160)), /unchanged lines/);
+  // Switch back to a.txt: scroll position and expanded fold are preserved.
+  screen.handleInput("[");
+  screen.handleInput("k");
+  screen.handleInput("]");
+  assert.equal(plain(screen.render(160)), rememberedA);
+  // Changing scope clears cached file states.
+  screen.setData("Next", files);
+  assert.match(plain(screen.render(160)), /unchanged lines/);
+});
+
+test("compact footer never splits hints mid-segment and CJK resizing stays fast via cached metrics", () => {
+  const ui = host();
+  const cjk = Array.from({ length: 400 }, (_, i) => `第${i + 1}行：这是一段用于测试中文软换行缓存性能的较长文本内容。`).join("\n") + "\n";
+  const screen = new DiffScreen(ui, theme(), "Scope", [patch("doc.md", cjk, cjk + "新增尾行\n")], () => {});
+  for (const width of [40, 80, 100, 160]) {
+    ui.terminal.columns = width;
+    const lines = screen.render(width);
+    assert.equal(lines.length, 24);
+    const footer = stripTerminalSequences(lines.at(-1)!).trimEnd();
+    assert.ok(footer.includes("Focus: Diff"));
+    assert.ok(!footer.endsWith("·"), `footer at width ${width} must not end with dangling separator`);
+  }
+  const view = new PatchDiff(patch("doc.md", null, cjk));
+  const start = performance.now();
+  for (let w = 40; w < 120; w++) view.rowCount(w, "unified");
+  assert.ok(performance.now() - start < 2000, "80 consecutive CJK reflows stay fast with cached grapheme metrics");
 });

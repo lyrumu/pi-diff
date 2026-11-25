@@ -1,12 +1,13 @@
 /** Phase 2 checks against real Git, isolated in disposable repositories. */
 import assert from "node:assert/strict";
+import { isUtf8 } from "node:buffer";
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
-import { chunksByFile, countPatch, MAX_PATCH_BYTES, MAX_TOTAL_PATCH_BYTES } from "../src/diff-engine.ts";
+import { chunksByFile, countPatch, isBinary, makeFilePatch, MAX_PATCH_BYTES, MAX_TOTAL_PATCH_BYTES } from "../src/diff-engine.ts";
 import { Git, VCS_DIFF_CONTEXT_LINES } from "../src/git.ts";
 
 const exec = promisify(execFile);
@@ -20,6 +21,50 @@ test("patch counts distinguish source prefixes from file headers across hunks an
   ].join("\n");
   assert.deepEqual(countPatch(patch), { additions: 2, deletions: 1 });
   assert.deepEqual(countPatch("--- a/x\n+++ b/x\n"), { additions: 0, deletions: 0 });
+});
+
+test("binary classification preserves non-UTF-8 byte changes and valid UTF-8 text", () => {
+  const oldBytes = Buffer.from([0xff, 0xfe, 0xfd]);
+  const newBytes = Buffer.from([0xff, 0xfe, 0xfc]);
+  assert.equal(oldBytes.toString("utf8"), newBytes.toString("utf8"), "lossy decoding would hide the change");
+  assert.equal(isBinary(Buffer.from("a\0b")), true);
+  for (const [oldContent, newContent, status] of [
+    [null, newBytes, "added"],
+    [oldBytes, newBytes, "modified"],
+    [oldBytes, null, "deleted"],
+    [Buffer.from("text\n"), newBytes, "modified"],
+    [oldBytes, Buffer.from("text\n"), "modified"],
+  ] as const) {
+    const patch = makeFilePatch("opaque.bin", oldContent, newContent);
+    assert.equal(patch.status, status);
+    assert.equal(patch.binary, true);
+    assert.equal(patch.patch, "");
+    assert.equal(patch.additions + patch.deletions, 0);
+  }
+  for (const text of ["", "ordinary text\n", "中文 😀\n", "actual \uFFFD character\n", '<svg><circle r="1"/></svg>\n']) {
+    assert.equal(isBinary(Buffer.from(text)), false);
+    const patch = makeFilePatch("text.svg", Buffer.from(text), Buffer.from(`${text}changed\n`));
+    assert.equal(patch.binary, undefined);
+    assert.match(patch.patch, /\+changed/);
+  }
+});
+
+test("file patches retain supplied mode metadata without inventing legacy modes", () => {
+  const contents = Buffer.from("same\n");
+  const legacy = makeFilePatch("legacy", contents, contents);
+  assert.ok(!("oldMode" in legacy));
+  assert.ok(!("newMode" in legacy));
+  const modeOnly = makeFilePatch("script", contents, contents, { oldMode: "100644", newMode: "100755" });
+  assert.equal(modeOnly.oldMode, "100644");
+  assert.equal(modeOnly.newMode, "100755");
+  assert.deepEqual(countPatch(modeOnly.patch), { additions: 0, deletions: 0 });
+  const added = makeFilePatch("link", null, contents, { oldMode: null, newMode: "120000" });
+  assert.equal(added.oldMode, null);
+  assert.equal(added.newMode, "120000");
+  const deleted = makeFilePatch("binary", Buffer.from([0]), null, { oldMode: "100755", newMode: null });
+  assert.equal(deleted.oldMode, "100755");
+  assert.equal(deleted.newMode, null);
+  assert.equal(deleted.binary, true);
 });
 
 async function repository(fn: (dir: string) => Promise<void>, commit = true) {
@@ -196,6 +241,78 @@ test("subdirectory scopes, unusual paths, binary, symlinks, empty files and 12-l
   });
 });
 
+test("Git retains binary and type-change modes before replacing binary patches with notices", async () => {
+  await repository(async (dir) => {
+    await git(dir, "config", "core.filemode", "true");
+    await writeFile(join(dir, "binary"), Buffer.from([0, 1]), { mode: 0o644 });
+    await writeFile(join(dir, "deleted"), Buffer.from([0, 1]), { mode: 0o644 });
+    await writeFile(join(dir, "link"), "target", { mode: 0o644 });
+    await git(dir, "add", "-A");
+    await git(dir, "commit", "-qm", "mode fixtures");
+    await writeFile(join(dir, "binary"), Buffer.from([0, 2]));
+    await chmod(join(dir, "binary"), 0o755);
+    await rm(join(dir, "deleted"));
+    await writeFile(join(dir, "added"), Buffer.from([0, 2]), { mode: 0o644 });
+    await rm(join(dir, "link"));
+    await symlink("target", join(dir, "link"));
+    for (const scope of ["unstaged", "working", "branch"] as const) {
+      const files = await Git.diff(dir, scope, { base: "HEAD" });
+      for (const [name, oldMode, newMode] of [
+        ["binary", "100644", "100755"],
+        ["added", null, "100644"],
+        ["deleted", "100644", null],
+        ["link", "100644", "120000"],
+      ] as const) {
+        const file = files.find((file) => file.file === name)!;
+        assert.equal(file.oldMode, oldMode, `${scope}: ${name} old mode`);
+        assert.equal(file.newMode, newMode, `${scope}: ${name} new mode`);
+        if (name !== "link") {
+          assert.equal(file.binary, true);
+          assert.equal(file.patch, "");
+        }
+      }
+    }
+  });
+});
+
+test("Git isolates invalid UTF-8 patches without hiding valid neighboring text", async () => {
+  await repository(async (dir) => {
+    const before = Buffer.from([0xff, 0xfe, 0xfd]);
+    const after = Buffer.from([0xff, 0xfe, 0xfc]);
+    await git(dir, "config", "core.filemode", "true");
+    await writeFile(join(dir, "opaque.bin"), before, { mode: 0o644 });
+    await writeFile(join(dir, "deleted.bin"), before);
+    await writeFile(join(dir, "vector.svg"), '<svg>old 中文 \uFFFD</svg>\n');
+    await git(dir, "add", "-A");
+    await git(dir, "commit", "-qm", "UTF-8 fixtures");
+    await writeFile(join(dir, "opaque.bin"), after);
+    await chmod(join(dir, "opaque.bin"), 0o755);
+    await rm(join(dir, "deleted.bin"));
+    await writeFile(join(dir, "added.bin"), after);
+    await writeFile(join(dir, "vector.svg"), '<svg>new 中文 \uFFFD</svg>\n');
+    const status = await git(dir, "status", "--porcelain=v1", "-z");
+    const index = await readFile(join(dir, ".git", "index"));
+    for (const scope of ["unstaged", "working", "branch"] as const) {
+      const files = await Git.diff(dir, scope, { base: "HEAD" });
+      for (const [name, expected] of [["opaque.bin", "modified"], ["added.bin", "added"], ["deleted.bin", "deleted"]] as const) {
+        const file = files.find((file) => file.file === name)!;
+        assert.equal(file.status, expected);
+        assert.equal(file.binary, true);
+        assert.equal(file.patch, "");
+        assert.equal(file.additions + file.deletions, 0);
+      }
+      assert.equal(files.find((file) => file.file === "opaque.bin")!.oldMode, "100644");
+      assert.equal(files.find((file) => file.file === "opaque.bin")!.newMode, "100755");
+      const vector = files.find((file) => file.file === "vector.svg")!;
+      assert.equal(vector.binary, undefined);
+      assert.match(vector.patch, /-<svg>old 中文 \uFFFD<\/svg>/);
+      assert.match(vector.patch, /\+<svg>new 中文 \uFFFD<\/svg>/);
+    }
+    assert.deepEqual(await readFile(join(dir, ".git", "index")), index);
+    assert.equal(await git(dir, "status", "--porcelain=v1", "-z"), status);
+  });
+});
+
 test("per-file and aggregate budgets retain filenames and counts without partial patches", async () => {
   await repository(async (dir) => {
     const line = "x".repeat(998) + "\n";
@@ -231,6 +348,33 @@ test("per-file and aggregate budgets retain filenames and counts without partial
     assert.equal(truncated[1]!.tooLarge, true);
     assert.equal(truncated[1]!.additions, 6000);
     assert.equal(countPatch(truncated[1]!.patch).additions, 0);
+  });
+});
+
+test("a batch clipped inside a UTF-8 character preserves completed patches and the Git budget", async () => {
+  await repository(async (dir) => {
+    for (const name of ["a.txt", "b.txt", "c.txt"]) await writeFile(join(dir, name), "before\n");
+    await git(dir, "add", "-A");
+    await git(dir, "commit", "-qm", "text files");
+    await writeFile(join(dir, "a.txt"), "first \uFFFD\n");
+    await writeFile(join(dir, "c.txt"), "last\n");
+    const large = "文".repeat(Math.ceil(MAX_TOTAL_PATCH_BYTES / 3));
+    let clipped = false;
+    for (const prefix of ["", "x", "xx"]) {
+      await writeFile(join(dir, "b.txt"), `${prefix}${large}\n`);
+      const { stdout } = await exec("git", ["diff", "--no-ext-diff", "--no-renames", "--unified=12"], { cwd: dir, maxBuffer: MAX_TOTAL_PATCH_BYTES * 2, encoding: "buffer" });
+      assert.equal(isUtf8(stdout), true);
+      clipped = !isUtf8(stdout.subarray(0, MAX_TOTAL_PATCH_BYTES));
+      if (clipped) break;
+    }
+    assert.equal(clipped, true);
+    const files = await Git.diff(dir, "unstaged");
+    assert.match(files[0]!.patch, /\+first \uFFFD/);
+    assert.ok(files.slice(1).every((file) => file.tooLarge && !file.binary));
+    await writeFile(join(dir, "a.txt"), Buffer.from([0xff, 0x0a]));
+    const mixed = await Git.diff(dir, "unstaged");
+    assert.equal(mixed[0]!.binary, true);
+    assert.ok(mixed.slice(1).every((file) => file.tooLarge && !file.binary));
   });
 });
 
